@@ -1,0 +1,93 @@
+# Builds an unsigned portable Argus from an upstream release tag and publishes
+# it to this fork. No Windows code-signing certificate is used, so the upstream
+# shared EV certificate blocklist does not apply to these files.
+name: Unsigned portable release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream version tag (for example v0.10.0)
+        required: true
+        type: string
+      arch:
+        description: Target architecture
+        required: true
+        default: x64
+        type: choice
+        options:
+          - x64
+          - arm64
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unsigned-portable-${{ inputs.tag }}-${{ inputs.arch }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish unsigned portable (${{ inputs.arch }})
+    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out the upstream tag
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (git remote | Where-Object { $_ -eq "upstream" })) {
+            git remote add upstream https://github.com/Ray-lea/Argus.git
+          }
+          git fetch --depth=1 upstream "refs/tags/${{ inputs.tag }}:refs/tags/${{ inputs.tag }}"
+          git checkout --detach "refs/tags/${{ inputs.tag }}"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - name: Install Rust
+        run: |
+          $targetHost = if ("${{ inputs.arch }}" -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+          $toolchain = "$(Get-Content .rust-version)-$targetHost"
+          rustup toolchain install $toolchain --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default $toolchain
+      - name: Build portable executable
+        run: node scripts/build.mjs --arch ${{ inputs.arch }}
+      - name: Stage unsigned portable and checksums
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path staged -Force | Out-Null
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $name = "Argus_${version}_${{ inputs.arch }}.exe"
+          Copy-Item -LiteralPath "target/release/argus.exe" -Destination (Join-Path "staged" $name)
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path "staged" $name)).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path staged).Path "SHA256SUMS.txt"), "$hash  $name`n")
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tag = "unsigned-$version"
+          $sha = (git rev-parse HEAD).Trim()
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $notes = "Unsigned portable build of Argus $version, compiled from upstream tag ${{ inputs.tag }}.`n`n"
+          $notes += "- No Windows Authenticode signature; the upstream shared EV certificate is not used.`n"
+          $notes += "- Upstream source: https://github.com/Ray-lea/Argus/releases/tag/${{ inputs.tag }}`n"
+          $notes += "- SHA-256: see SHA256SUMS.txt`n"
+          Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag staged/* --clobber
+          } else {
+            gh release create $tag staged/* --target $sha --title "Argus $version (unsigned portable)" --notes-file $notesPath
+          }
